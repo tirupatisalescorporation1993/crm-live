@@ -571,7 +571,14 @@ const server = http.createServer(async (req, res) => {
 
   err(res, 'Not found');
 });
-
+  // Create default admin user
+  if (!data.users.some(u => u.id === 'admin')) {
+    const salt = crypto.randomBytes(8).toString('hex');
+    const hash = hashPassword('admin123', salt);
+    data.users.push({ id: 'admin', name: 'ADMIN', role: 'admin', salt, hash, off: 0, created: Date.now() });
+    saveData(data);
+    console.log('Default admin user created: admin / admin123');
+  }
 server.listen(PORT, '0.0.0.0', () => {
   console.log('CRM Server running on port ' + PORT);
   console.log('Admin login: admin / admin123');
