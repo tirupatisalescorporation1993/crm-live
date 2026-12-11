@@ -231,8 +231,10 @@ function multipart(req) {
 
 function serveStatic() {
   const htmlPath = path.join(__dirname, 'public', 'index.html');
-  if (!fs.existsSync(htmlPath)) return null;
-  return fs.readFileSync(htmlPath, 'utf8');
+  if (fs.existsSync(htmlPath)) return fs.readFileSync(htmlPath, 'utf8');
+  const rootPath = path.join(__dirname, 'index.html');
+  if (fs.existsSync(rootPath)) return fs.readFileSync(rootPath, 'utf8');
+  return null;
 }
 
 const server = http.createServer(async (req, res) => {
