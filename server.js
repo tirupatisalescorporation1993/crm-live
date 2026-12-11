@@ -2,113 +2,62 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DATABASE_URL, PORT = 3000 } = process.env;
+const { PORT = 3000 } = process.env;
 
-let db;
-function getDb() {
-  if (db) return db;
-  if (DATABASE_URL) {
-    const Database = require('better-sqlite3');
-    db = new Database(DATABASE_URL);
-  } else {
-    const dir = path.join(__dirname, 'data');
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const Database = require('better-sqlite3');
-    db = new Database(path.join(dir, 'crm.sqlite'));
+const DATA_FILE = path.join(__dirname, 'data', 'crm.json');
+const DIR = path.join(__dirname, 'data');
+
+function ensureDir() {
+  if (!fs.existsSync(DIR)) fs.mkdirSync(DIR, { recursive: true });
+}
+
+function loadData() {
+  ensureDir();
+  if (!fs.existsSync(DATA_FILE)) {
+    const initial = { users: [], customers: [], sales: [], projects: [], targets: [], settings: { mapsKey: '' }, seq: 1 };
+    fs.writeFileSync(DATA_FILE, JSON.stringify(initial));
+    return initial;
   }
-  db.pragma('journal_mode = WAL');
-  db.exec(`CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY, name TEXT, role TEXT DEFAULT 'employee',
-    salt TEXT, hash TEXT, off INTEGER DEFAULT 0, created INTEGER
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS customers (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    segment TEXT, code TEXT, name TEXT, contact TEXT, desig TEXT,
-    phone TEXT, status TEXT DEFAULT 'ACTIVE', email TEXT, area TEXT,
-    city TEXT, address TEXT, pin TEXT, phone2 TEXT, pmob TEXT,
-    land TEXT, remark TEXT, group_col TEXT, branch TEXT, gaddr TEXT,
-    glink TEXT, lat TEXT, lng TEXT, person TEXT,
-    left_flag TEXT DEFAULT '', leftdate TEXT,
-    shiftco TEXT, shiftcity TEXT, shiftdesig TEXT, shiftphone TEXT,
-    shiftnote TEXT, shiftdate TEXT,
-    created INTEGER
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS sales (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    customer_id INTEGER, month TEXT, amount REAL DEFAULT 0,
-    product TEXT DEFAULT '',
-    FOREIGN KEY (customer_id) REFERENCES customers(id)
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS projects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT, company TEXT, cust_id INTEGER, kind TEXT DEFAULT 'NEW',
-    stage TEXT DEFAULT 'Lead', sector TEXT, city TEXT, location TEXT,
-    glink TEXT, start TEXT, end TEXT, value REAL DEFAULT 0,
-    prob INTEGER DEFAULT 20, load TEXT, voltage TEXT, contact TEXT,
-    mobile TEXT, competitor TEXT, nextAct TEXT, nextDate TEXT,
-    notes TEXT, person TEXT,
-    items TEXT DEFAULT '[]', exp TEXT DEFAULT '[]', log TEXT DEFAULT '[]',
-    created INTEGER, updated INTEGER
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS targets (
-    fy TEXT, person TEXT, total REAL DEFAULT 0, products TEXT DEFAULT '{}',
-    PRIMARY KEY (fy, person)
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY, value TEXT
-  )`);
-  const rows = db.prepare('SELECT count(*) as c FROM users').get();
-  if (rows.c === 0) {
-    const salt = crypto.randomBytes(8).toString('hex');
-    const hash = crypto.createHash('sha256').update('admin123' + salt).digest('hex');
-    db.prepare('INSERT INTO users (id, name, role, salt, hash, created) VALUES (?, ?, ?, ?, ?, ?)')
-      .run('admin', 'ADMIN', 'admin', salt, hash, Date.now());
+  try {
+    return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+  } catch {
+    const initial = { users: [], customers: [], sales: [], projects: [], targets: [], settings: { mapsKey: '' }, seq: 1 };
+    fs.writeFileSync(DATA_FILE, JSON.stringify(initial));
+    return initial;
   }
-  return db;
+}
+
+function saveData(data) {
+  ensureDir();
+  fs.writeFileSync(DATA_FILE, JSON.stringify(data));
 }
 
 function hashPassword(pw, salt) {
   return crypto.createHash('sha256').update(pw + salt).digest('hex');
 }
 
-function body(reader) {
-  return new Promise((resolve, reject) => {
-    let data = '';
-    reader.on('data', c => data += c);
-    reader.on('end', () => { try { resolve(JSON.parse(data)); } catch (e) { reject(e); } });
-    reader.on('error', reject);
-  });
+function json(res, obj) {
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+  res.end(JSON.stringify(obj));
 }
 
-function multipart(req) {
+function err(res, msg) { json(res, { ok: false, error: msg }); }
+
+function getToken(req) {
+  const auth = req.headers.authorization || '';
+  return auth.replace('Bearer ', '').trim();
+}
+
+function getUser(data, token) {
+  return data.users.find(u => u.id === token);
+}
+
+function body(reader) {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on('data', c => chunks.push(c));
-    req.on('end', () => {
-      const buf = Buffer.concat(chunks);
-      const contentType = req.headers['content-type'] || '';
-      const boundary = contentType.match(/boundary=([^;]+)/);
-      if (!boundary) return reject(new Error('No boundary'));
-      const b = '--' + boundary[1].replace(/"/g, '');
-      const result = {};
-      const parts = buf.toString().split(b).filter(p => p.trim() && !p.startsWith('--'));
-      for (const part of parts) {
-        const hdrEnd = part.indexOf('\r\n\r\n');
-        if (hdrEnd < 0) continue;
-        const hdrs = part.slice(0, hdrEnd);
-        const val = part.slice(hdrEnd + 4).replace(/\r\n$/, '');
-        const cd = hdrs.match(/Content-Disposition: form-data; name="([^"]+)"/);
-        if (!cd) continue;
-        const name = cd[1];
-        const fn = hdrs.match(/filename="([^"]+)"/);
-        if (fn) {
-          result[name] = { filename: fn[1], buffer: Buffer.from(val, 'binary'), value: val };
-        } else {
-          result[name] = val;
-        }
-      }
-      resolve(result);
-    });
+    let d = '';
+    reader.on('data', c => d += c);
+    reader.on('end', () => { try { resolve(JSON.parse(d)); } catch (e) { reject(e); } });
+    reader.on('error', reject);
   });
 }
 
@@ -147,7 +96,7 @@ function normStatus(v) {
 function normSeg2(t) {
   t = String(t || '').toUpperCase().replace(/\s+/g, ' ').trim();
   if (!t) return '';
-  t = t.replace(/\b(ELE|ELC)\b\.?/g, 'ELECTRICAL').replace(/\bTAXTILE\b/g, 'TEXTILE').replace(/\bDYING\b/g, 'DYEING').replace(/\b(CONRACTOR|CONTRACTR|CONTRCTOR)\b/g, 'CONTRACTOR').replace(/\bINDRUSTIAL\b/g, 'INDUSTRIAL');
+  t = t.replace(/\b(ELE|ELC)\b\.?/g, 'ELECTRICAL').replace(/\b(ELECTRIC|ELECTRICAL|ELCTRIC|ELECTRCAL)\b/g, 'ELECTRICAL').replace(/\bTAXTILE\b/g, 'TEXTILE').replace(/\bDYING\b/g, 'DYEING').replace(/\b(CONRACTOR|CONTRACTR|CONTRCTOR)\b/g, 'CONTRACTOR').replace(/\bINDRUSTIAL\b/g, 'INDUSTRIAL');
   t = t.replace(/\s*-\s*/g, ' - ').replace(/^( - )+|( - )+$/g, '').trim();
   return t;
 }
@@ -198,12 +147,12 @@ async function importXlsx(buffer, fname) {
   const body = A.slice(1);
   const teams = info.team == null ? [] : body.map(v => String(v[info.team]).trim()).filter(Boolean);
   const person = personFrom(fname, teams);
-  const db = getDb();
-  const existing = db.prepare('SELECT * FROM customers WHERE person = ?').all(person);
-  const existingMap = new Map();
+
+  const existing = data.customers.filter(c => c.person === person);
   const used = new Set();
   const rows = [];
   let skipped = 0, extra = 0, prev = null;
+  const salesMap = {};
 
   body.forEach(v => {
     const raw = {};
@@ -223,9 +172,7 @@ async function importXlsx(buffer, fname) {
     if (info.dept != null && String(v[info.dept]).trim()) rem.push('Department: ' + String(v[info.dept]).trim());
     raw.status = normStatus(raw.status);
     if (raw.phone2 && raw.phone2 === raw.phone) raw.phone2 = '';
-    const salesMap = {};
-    mon.forEach(([k, i]) => { const n = parseNum(v[i]); if (n) salesMap[k] = n; });
-    fyc.forEach(([y, h, i]) => { const n = parseNum(v[i]); if (n && mon.some(x => x[0].startsWith(String(y))) && !Object.keys(salesMap).some(k => k.startsWith(String(y)))) rem.push(h + ' total sales (monthly split not provided): ' + Math.round(n).toLocaleString('en-IN')); });
+    mon.forEach(([k, i]) => { const n = parseNum(v[i]); if (n) { salesMap[k] = (salesMap[k] || 0) + n; } });
     raw.remark = rem.filter(Boolean).join(' | ');
     const existingRow = existing.find(x => !used.has(x.id) && ((raw.code && x.code === raw.code) || x.name.toUpperCase() === raw.name.toUpperCase()));
     if (existingRow) {
@@ -235,433 +182,398 @@ async function importXlsx(buffer, fname) {
       raw.id = existingRow.id;
       if (existingRow.created) raw.created = existingRow.created;
     } else {
-      raw.id = null;
+      raw.id = data.seq++;
     }
     rows.push(raw);
   });
 
   const result = { ok: true, person, count: rows.length, skipped, extra, login: null, pw: null };
   const id = person.toLowerCase().replace(/[^a-z0-9]/g, '');
-  if (id && !db.prepare('SELECT id FROM users WHERE id = ?').get(id)) {
+  if (id && !data.users.some(u => u.id === id)) {
     const salt = crypto.randomBytes(8).toString('hex');
     const hash = hashPassword('1234', salt);
-    db.prepare('INSERT INTO users (id, name, role, salt, hash, created) VALUES (?, ?, ?, ?, ?, ?)').run(id, person.toUpperCase(), 'employee', salt, hash, Date.now());
+    data.users.push({ id, name: person.toUpperCase(), role: 'employee', salt, hash, off: 0, created: Date.now() });
     result.login = id;
     result.pw = '1234';
   }
 
-  const insertMany = db.transaction(() => {
-    for (const r of rows) {
-      if (r.id) {
-        const setClause = KEYS.filter(k => k !== 'id').map(k => k + ' = @' + k).join(', ');
-        db.prepare('UPDATE customers SET ' + setClause + ' WHERE id = @id').run(r);
-      } else {
-        const cols = KEYS.filter(k => k !== 'id').map(k => '@' + k);
-        const q = 'INSERT INTO customers (' + KEYS.filter(k => k !== 'id').join(', ') + ', created) VALUES (' + cols.join(', ') + ', @created)';
-        const stmt = db.prepare(q);
-        const row = { ...r, created: Date.now() };
-        KEYS.filter(k => k !== 'id').forEach(k => { if (row[k] == null) row[k] = ''; });
-        const info = stmt.run(row);
-        r.id = info.lastInsertRowid;
-      }
-      for (const [k, v] of Object.entries(salesMap)) {
-        db.prepare('INSERT OR REPLACE INTO sales (customer_id, month, amount, product) VALUES (?, ?, ?, "")').run(r.id, k, v);
-      }
+  for (const r of rows) {
+    const idx = data.customers.findIndex(c => c.id === r.id);
+    if (idx >= 0) {
+      data.customers[idx] = { ...data.customers[idx], ...r };
+    } else {
+      data.customers.push({ ...r, created: Date.now() });
     }
-  });
-  insertMany();
+  }
+
+  for (const [k, v] of Object.entries(salesMap)) {
+    const existingSale = data.sales.find(s => s.customer_person === person && s.month === k && !s.product);
+    if (existingSale) { existingSale.amount = v; }
+    else { data.sales.push({ id: data.sales.length + 1, customer_id: 0, customer_person: person, month: k, amount: v, product: '' }); }
+  }
+
+  saveData(data);
   return result;
 }
 
-function json(res, obj) { res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }); res.end(JSON.stringify(obj)); }
-function err(res, msg) { json(res, { ok: false, error: msg }); }
-function getToken(req) {
-  const auth = req.headers.authorization || '';
-  return auth.replace('Bearer ', '').trim();
-}
-function getUser(db, token) {
-  return db.prepare('SELECT id, name, role, off FROM users WHERE id = ?').get(token);
+function multipart(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks);
+      const contentType = req.headers['content-type'] || '';
+      const boundary = contentType.match(/boundary=([^;]+)/);
+      if (!boundary) return reject(new Error('No boundary'));
+      const b = '--' + boundary[1].replace(/"/g, '');
+      const result = {};
+      const parts = buf.toString().split(b).filter(p => p.trim() && !p.startsWith('--'));
+      for (const part of parts) {
+        const hdrEnd = part.indexOf('\r\n\r\n');
+        if (hdrEnd < 0) continue;
+        const hdrs = part.slice(0, hdrEnd);
+        const val = part.slice(hdrEnd + 4).replace(/\r\n$/, '');
+        const cd = hdrs.match(/Content-Disposition: form-data; name="([^"]+)"/);
+        if (!cd) continue;
+        const name = cd[1];
+        const fn = hdrs.match(/filename="([^"]+)"/);
+        if (fn) {
+          result[name] = { filename: fn[1], buffer: Buffer.from(val, 'binary'), value: val };
+        } else {
+          result[name] = val;
+        }
+      }
+      resolve(result);
+    });
+  });
 }
 
 function serveStatic() {
   const htmlPath = path.join(__dirname, 'public', 'index.html');
-  if (!fs.existsSync(htmlPath)) return;
-  const html = fs.readFileSync(htmlPath, 'utf8');
-  return (req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html', 'Access-Control-Allow-Origin': '*' });
-    res.end(html);
-  };
+  if (!fs.existsSync(htmlPath)) return null;
+  return fs.readFileSync(htmlPath, 'utf8');
 }
 
-function createServer() {
-  const server = http.createServer(async (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    if (req.method === 'OPTIONS') { res.writeHead(200); res.end(); return; }
+const server = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') { res.writeHead(200); res.end(); return; }
 
-    const url = new URL(req.url, 'http://' + req.headers.host);
-    const db = getDb();
-    const token = getToken(req);
-    let currentUser = token ? getUser(db, token) : null;
-    if (currentUser && currentUser.off) currentUser = null;
+  const url = new URL(req.url, 'http://' + req.headers.host);
+  const data = loadData();
+  const token = getToken(req);
+  let currentUser = token ? getUser(data, token) : null;
+  if (currentUser && currentUser.off) currentUser = null;
 
-    if (url.pathname === '/api/login' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const id = String(body.user || '').trim().toLowerCase();
-      const pass = String(body.pass || '');
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
-      if (!user) return err(res, 'Incorrect ID or password');
-      if (user.off) return err(res, 'This login is disabled. Please contact the administrator.');
-      const h = hashPassword(pass, user.salt);
-      if (h !== user.hash) return err(res, 'Incorrect ID or password');
-      return json(res, { ok: true, token: user.id, role: user.role, name: user.name, id: user.id });
-    }
-
-    if (!currentUser) {
-      if (url.pathname === '/' || url.pathname === '') { const s = serveStatic(); return s(req, res); }
-      return err(res, 'Unauthorized');
-    }
-
-    const adm = currentUser.role === 'admin';
-
-    if (url.pathname === '/api/data' && req.method === 'GET') {
-      const people = adm
-        ? [...new Set([...db.prepare("SELECT name FROM users WHERE role = 'employee'").all().map(u => u.name),
-          ...db.prepare('SELECT DISTINCT person FROM customers').all().map(r => r.person)])]
-        : [currentUser.name];
-      const allSales = db.prepare('SELECT * FROM sales').all();
-      const allCust = db.prepare('SELECT * FROM customers').all();
-      const mo = [...new Set(allSales.map(s => s.month))].sort();
-      const data = people.map(p => ({
-        name: p,
-        months: mo,
-        rows: allCust.filter(c => c.person === p).map(c => {
-          const sales = allSales.filter(s => s.customer_id === c.id);
-          const m = {};
-          sales.forEach(s => { if (s.amount) m[s.month] = s.amount; });
-          return { ...c, m, s: mo.map(k => m[k] || 0) };
-        })
-      }));
-      return json(res, { ok: true, data });
-    }
-
-    if (url.pathname === '/api/add' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const d = body.data || {};
-      if (!String(d.name || '').trim()) return err(res, 'Customer name is required');
-      const stmt = db.prepare('INSERT INTO customers (' + KEYS.join(', ') + ', created) VALUES (' + KEYS.map(k => '@' + k).join(', ') + ', @created)');
-      const row = { created: Date.now(), person: adm ? (body.person || currentUser.name) : currentUser.name };
-      KEYS.forEach(k => row[k] = String(d[k] == null ? '' : d[k]).trim());
-      const info = stmt.run(row);
-      return json(res, { ok: true, id: info.lastInsertRowid });
-    }
-
-    if (url.pathname === '/api/edit' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(body.id);
-      if (!customer || (!adm && customer.person !== currentUser.name)) return err(res, 'Not allowed');
-      const d = body.data || {};
-      const setParts = [];
-      const params = {};
-      for (const [k, v] of Object.entries(d)) { if (KEYS.includes(k)) { setParts.push(k + ' = @' + k); params['@' + k] = String(v).trim(); } }
-      if (body.person && adm) { setParts.push('person = @person'); params['@person'] = body.person; }
-      if (setParts.length) db.prepare('UPDATE customers SET ' + setParts.join(', ') + ' WHERE id = @id').run({ ...params, id: body.id });
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/del' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(body.id);
-      if (!customer || (!adm && customer.person !== currentUser.name)) return err(res, 'Not allowed');
-      db.prepare('DELETE FROM sales WHERE customer_id = ?').run(body.id);
-      db.prepare('DELETE FROM customers WHERE id = ?').run(body.id);
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/sale' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(body.id);
-      if (!customer || (!adm && customer.person !== currentUser.name)) return err(res, 'Not allowed');
-      const n = Number(body.amount);
-      if (String(body.month) > new Date().toISOString().slice(0, 7)) return err(res, 'Future months are not allowed');
-      if (!/^\d{4}-\d\d$/.test(body.month) || isNaN(n)) return err(res, 'Invalid month or amount');
-      const product = body.product || '';
-      if (product) {
-        const PRODUCTS = ['CABLE','SWITCHGEAR','LIGHTING','DRIVER','PANEL','MRO','COPPER','ARCHITECTURAL LIGHTING','ELV'];
-        if (!PRODUCTS.includes(product)) return err(res, 'Invalid product');
-        db.prepare('INSERT OR REPLACE INTO sales (customer_id, month, amount, product) VALUES (?, ?, ?, ?)').run(body.id, body.month, n, product);
-      } else if (n) {
-        db.prepare('INSERT OR REPLACE INTO sales (customer_id, month, amount, product) VALUES (?, ?, ?, "")').run(body.id, body.month, n);
-      } else {
-        db.prepare('DELETE FROM sales WHERE customer_id = ? AND month = ? AND product = ?').run(body.id, body.month, product || '');
-      }
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/import' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      try {
-        const fd = await multipart(req);
-        const file = fd.file;
-        if (!file) return err(res, 'No file uploaded');
-        const result = await importXlsx(file.buffer || Buffer.from(file.value || '', 'binary'), file.filename || 'upload.xlsx');
-        return json(res, result);
-      } catch (e) { return err(res, e.message); }
-    }
-
-    if (url.pathname === '/api/export' && req.method === 'GET') {
-      const person = adm ? (url.searchParams.get('person') || '') : currentUser.name;
-      const query = person ? 'WHERE person = @person' : '';
-      const customers = db.prepare('SELECT * FROM customers ' + query).all(person ? { person } : {});
-      const allSales = db.prepare('SELECT * FROM sales').all();
-      const mo = [...new Set(allSales.map(s => s.month))].sort();
-      const MN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-      const mName = k => MN[+k.slice(5) - 1] + " '" + k.slice(2, 4);
-      const rows = customers.map((c, i) => {
-        const sales = allSales.filter(s => s.customer_id === c.id);
-        const m = {};
-        sales.forEach(s => { m[s.month] = s.amount; });
-        return [i + 1, c.segment, c.code, c.name, c.contact, c.desig, c.phone, c.status, c.email, c.area, c.city, c.person, c.address, c.pin, c.phone2, c.pmob, c.land, c.remark, c.group, c.branch, c.gaddr, ...mo.map(k => m[k] || '')];
-      });
-      const XLSX = require('xlsx');
-      const wb = XLSX.utils.book_new();
-      const header = ['Sr. No.','SEGMENT','TFAT CODE','CUSTOMER NAME','Contact person','Designation','Contact No. 1','ACTIVE/INAACTIVE','E-Mail','Area','City','TSC TEAM','Address','PINCODE','Mobile 2','Personal Mobile','Landline','Remark','Group','Branch','Google Address', ...mo.map(k => MN[+k.slice(5) - 1] + ' ' + k.slice(2, 4))];
-      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([header, ...rows]), 'MASTER DATA');
-      const file = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
-      return json(res, { ok: true, name: (person || 'ALL_TEAM') + '.xlsx', file });
-    }
-
-    if (url.pathname === '/api/targets' && req.method === 'GET') {
-      const targets = {};
-      db.prepare('SELECT * FROM targets').all().forEach(t => {
-        if (!targets[t.fy]) targets[t.fy] = {};
-        targets[t.fy][t.person] = { total: t.total, products: JSON.parse(t.products || '{}') };
-      });
-      return json(res, { ok: true, targets });
-    }
-
-    if (url.pathname === '/api/settarget' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      db.prepare('INSERT OR REPLACE INTO targets (fy, person, total, products) VALUES (?, ?, ?, ?)')
-        .run(body.fy, body.person, Number(body.total) || 0, JSON.stringify(body.products || {}));
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/settings' && req.method === 'GET') {
-      const mapsKey = db.prepare("SELECT value FROM settings WHERE key = 'mapsKey'").get();
-      return json(res, { ok: true, mapsKey: mapsKey ? mapsKey.value : '' });
-    }
-
-    if (url.pathname === '/api/setsettings' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run('mapsKey', String(body.mapsKey || '').trim());
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/projects' && req.method === 'GET') {
-      const projects = db.prepare('SELECT * FROM projects').all().filter(p => adm || p.person === currentUser.name);
-      return json(res, { ok: true, projects: projects.map(p => ({ ...p, items: JSON.parse(p.items || '[]'), exp: JSON.parse(p.exp || '[]'), log: JSON.parse(p.log || '[]') })) });
-    }
-
-    if (url.pathname === '/api/saveproject' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const d = body.project || {};
-      if (!String(d.title || '').trim()) return err(res, 'Project name is required');
-      if (!String(d.company || '').trim()) return err(res, 'Company is required');
-      const clean = d => {
-        const t = (v, n = 500) => String(v == null ? '' : v).slice(0, n);
-        const n = v => { const n = Number(v); return isFinite(n) ? n : 0; };
-        const A = v => Array.isArray(v) ? v : [];
-        return {
-          title: t(d.title, 200), company: t(d.company, 200), custId: d.custId ? Number(d.custId) : null,
-          kind: t(d.kind, 10), stage: t(d.stage, 20), sector: t(d.sector, 60),
-          city: t(d.city, 100), location: t(d.location, 400), glink: t(d.glink, 500),
-          start: t(d.start, 10), end: t(d.end, 10), value: n(d.value), prob: Math.min(100, Math.max(0, n(d.prob))),
-          load: t(d.load, 40), voltage: t(d.voltage, 20), contact: t(d.contact, 100),
-          mobile: t(d.mobile, 20), competitor: t(d.competitor, 200), nextAct: t(d.nextAct, 300), nextDate: t(d.nextDate, 10),
-          notes: t(d.notes, 3000), person: adm ? (d.person || currentUser.name) : currentUser.name,
-          items: JSON.stringify(A(d.items).slice(0, 300).map(i => ({ cat: t(i.cat, 40), desc: t(i.desc, 300), qty: n(i.qty), unit: t(i.unit, 20), value: n(i.value), status: t(i.status, 20) }))),
-          exp: JSON.stringify(A(d.exp).slice(0, 100).map(i => ({ type: t(i.type, 40), location: t(i.location, 300), details: t(i.details, 1500), needs: t(i.needs, 1500), date: t(i.date, 10), value: n(i.value), status: t(i.status, 20) }))),
-          log: JSON.stringify(A(d.log).slice(0, 500).map(i => ({ d: t(i.d, 10), text: t(i.text, 1500), by: t(i.by, 80) }))),
-          updated: Date.now()
-        };
-      };
-      if (d.id) {
-        const p = db.prepare('SELECT * FROM projects WHERE id = ?').get(d.id);
-        if (!p || (!adm && p.person !== currentUser.name)) return err(res, 'Not allowed');
-        const c = clean(d);
-        const setParts = [];
-        const params = {};
-        for (const [k, v] of Object.entries(c)) { if (k !== 'id') { setParts.push(k + ' = @' + k); params['@' + k] = v; } }
-        params['@id'] = d.id;
-        db.prepare('UPDATE projects SET ' + setParts.join(', ') + ' WHERE id = @id').run(params);
-        return json(res, { ok: true, id: d.id });
-      } else {
-        const c = clean(d);
-        const info = db.prepare('INSERT INTO projects (' + Object.keys(c).join(', ') + ', created) VALUES (' + Object.keys(c).map(k => '@' + k).join(', ') + ', @created)').run({ ...c, created: Date.now() });
-        return json(res, { ok: true, id: info.lastInsertRowid });
-      }
-    }
-
-    if (url.pathname === '/api/delproject' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const p = db.prepare('SELECT * FROM projects WHERE id = ?').get(body.id);
-      if (!p || (!adm && p.person !== currentUser.name)) return err(res, 'Not allowed');
-      db.prepare('DELETE FROM projects WHERE id = ?').run(body.id);
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/backup' && req.method === 'GET') {
-      if (!adm) return err(res, 'Admin only');
-      const users = db.prepare('SELECT id, name, role, off, created FROM users').all();
-      const customers = db.prepare('SELECT * FROM customers').all();
-      const sales = db.prepare('SELECT * FROM sales').all();
-      const projects = db.prepare('SELECT * FROM projects').all();
-      const targets = db.prepare('SELECT * FROM targets').all();
-      const settings = db.prepare('SELECT * FROM settings').all();
-      return json(res, { ok: true, json: JSON.stringify({ users, rows: customers, sales, projects, targets, settings }) });
-    }
-
-    if (url.pathname === '/api/restore' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const data = JSON.parse(body.json);
-      if (!data.users || !data.rows) return err(res, 'Invalid backup file');
-      const tx = db.transaction(() => {
-        db.prepare('DELETE FROM users').run();
-        db.prepare('DELETE FROM customers').run();
-        db.prepare('DELETE FROM sales').run();
-        db.prepare('DELETE FROM projects').run();
-        db.prepare('DELETE FROM targets').run();
-        for (const u of data.users) {
-          db.prepare('INSERT INTO users (id, name, role, off, created) VALUES (?, ?, ?, ?, ?)').run(u.id, u.name, u.role, u.off ? 1 : 0, u.created);
-        }
-        for (const c of data.rows) {
-          const cols = Object.keys(c).filter(k => k !== 'id').map(k => '@' + k);
-          db.prepare('INSERT INTO customers (' + Object.keys(c).join(', ') + ') VALUES (' + cols.join(', ') + ')').run(c);
-        }
-        if (data.sales) for (const s of data.sales) db.prepare('INSERT INTO sales (id, customer_id, month, amount, product) VALUES (?, ?, ?, ?, ?)').run(s.id, s.customer_id, s.month, s.amount, s.product || '');
-        if (data.projects) for (const p of data.projects) {
-          const keys = Object.keys(p).filter(k => k !== 'id');
-          db.prepare('INSERT INTO projects (' + keys.join(', ') + ') VALUES (' + keys.map(k => '@' + k).join(', ') + ')').run(p);
-        }
-        if (data.targets) for (const t of data.targets) db.prepare('INSERT OR REPLACE INTO targets (fy, person, total, products) VALUES (?, ?, ?, ?)').run(t.fy, t.person, t.total, JSON.stringify(t.products || {}));
-        if (data.settings) for (const s of data.settings) db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(s.key, s.value);
-      });
-      tx();
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/users' && req.method === 'GET') {
-      if (!adm) return err(res, 'Admin only');
-      const users = db.prepare('SELECT id, name, role, off, created FROM users').all();
-      return json(res, { ok: true, users });
-    }
-
-    if (url.pathname === '/api/adduser' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const id = String(body.id || '').trim().toLowerCase();
-      const role = body.role === 'admin' ? 'admin' : 'employee';
-      let name = String(body.name || '').trim();
-      if (!id || !body.pw || !name) return err(res, 'Name, login ID and password are all required');
-      if (!/^[a-z0-9._-]{3,30}$/.test(id)) return err(res, 'Login ID must be 3 to 30 characters: letters, numbers, dot, dash or underscore');
-      if (String(body.pw).length < 6) return err(res, 'Password must be at least 6 characters');
-      if (db.prepare('SELECT id FROM users WHERE id = ?').get(id)) return err(res, 'This login ID already exists');
-      if (role === 'employee') { name = name.toUpperCase(); if (db.prepare('SELECT id FROM users WHERE role = ? AND name = ?').get('employee', name)) return err(res, 'A marketing person with this name already has a login'); }
-      const salt = crypto.randomBytes(8).toString('hex');
-      const hash = hashPassword(body.pw, salt);
-      db.prepare('INSERT INTO users (id, name, role, salt, hash, created) VALUES (?, ?, ?, ?, ?, ?)').run(id, name, role, salt, hash, Date.now());
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/edituser' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(body.id);
-      if (!user) return err(res, 'User not found');
-      const nrole = body.role === undefined ? user.role : (body.role === 'admin' ? 'admin' : 'employee');
-      const noff = body.off === undefined ? !!user.off : !!body.off;
-      if (user.id === currentUser.id && (nrole !== 'admin' || noff)) return err(res, 'You cannot change your own role or disable your own login');
-      if (user.role === 'admin' && (nrole !== 'admin' || noff) && db.prepare("SELECT count(*) as c FROM users WHERE role = 'admin' AND off = 0").get().c <= 1) return err(res, 'At least one active administrator is required');
-      let nname = body.name === undefined ? user.name : String(body.name).trim();
-      if (!nname) return err(res, 'Name is required');
-      if (nrole === 'employee') nname = nname.toUpperCase();
-      if (nrole === 'employee' && db.prepare('SELECT id FROM users WHERE role = ? AND name = ? AND id != ?').get('employee', nname, body.id)) return err(res, 'A marketing person with this name already exists');
-      if (nname !== user.name && user.role === 'employee') {
-        db.prepare('UPDATE customers SET person = ? WHERE person = ?').run(nname, user.name);
-        db.prepare('UPDATE projects SET person = ? WHERE person = ?').run(nname, user.name);
-      }
-      db.prepare('UPDATE users SET name = ?, role = ?, off = ? WHERE id = ?').run(nname, nrole, noff ? 1 : 0, body.id);
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/setpw' && req.method === 'POST') {
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(body.id);
-      if (!user || (!adm && user.id !== currentUser.id)) return err(res, 'Not allowed');
-      if (String(body.pw || '').length < 6) return err(res, 'Password must be at least 6 characters');
-      const salt = crypto.randomBytes(8).toString('hex');
-      const hash = hashPassword(body.pw, salt);
-      db.prepare('UPDATE users SET salt = ?, hash = ? WHERE id = ?').run(salt, hash, body.id);
-      return json(res, { ok: true });
-    }
-
-    if (url.pathname === '/api/deluser' && req.method === 'POST') {
-      if (!adm) return err(res, 'Admin only');
-      let body;
-      try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
-      const user = db.prepare('SELECT * FROM users WHERE id = ?').get(body.id);
-      if (!user) return err(res, 'User not found');
-      if (user.id === currentUser.id) return err(res, 'You cannot remove your own login');
-      if (user.role === 'admin' && db.prepare("SELECT count(*) as c FROM users WHERE role = 'admin' AND off = 0").get().c <= 1) return err(res, 'At least one active administrator is required');
-      db.prepare('DELETE FROM users WHERE id = ?').run(body.id);
-      return json(res, { ok: true });
-    }
-
-    return err(res, 'Not found');
-  });
-
-  // Serve static files and index.html
-  const staticDir = path.join(__dirname, 'public');
-  if (fs.existsSync(staticDir)) {
-    server.on('request', (req, res) => {
-      if (req.method !== 'GET') return;
-      const u = new URL(req.url, 'http://' + req.headers.host);
-      let filePath = path.join(staticDir, decodeURIComponent(u.pathname));
-      if (filePath.endsWith('/')) filePath += 'index.html';
-      if (!filePath.startsWith(staticDir)) { res.writeHead(403); res.end(); return; }
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-        const ext = path.extname(filePath);
-        const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'application/javascript', '.json': 'application/json', '.png': 'image/png', '.ico': 'image/x-icon', '.svg': 'image/svg+xml', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.eot': 'application/vnd.ms-fontobject', '.map': 'application/json' };
-        res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream', 'Access-Control-Allow-Origin': '*' });
-        fs.createReadStream(filePath).pipe(res);
-      }
-    });
+  if (url.pathname === '/' || url.pathname === '') {
+    const html = serveStatic();
+    if (html) { res.writeHead(200, { 'Content-Type': 'text/html' }); res.end(html); return; }
+    res.writeHead(200); res.end('CRM Server Running'); return;
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log('CRM Server running on port ' + PORT);
-    console.log('Admin login: admin / admin123');
-    console.log('Data: ' + (DATABASE_URL ? 'External database' : path.join(__dirname, 'data', 'crm.sqlite')));
-  });
-  return server;
-}
+  if (url.pathname === '/api/login' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const id = String(body.user || '').trim().toLowerCase();
+    const pass = String(body.pass || '');
+    const user = data.users.find(u => u.id === id);
+    if (!user) return err(res, 'Incorrect ID or password');
+    if (user.off) return err(res, 'This login is disabled.');
+    const h = hashPassword(pass, user.salt);
+    if (h !== user.hash) return err(res, 'Incorrect ID or password');
+    return json(res, { ok: true, token: user.id, role: user.role, name: user.name, id: user.id });
+  }
 
-createServer();
+  if (!currentUser) return err(res, 'Unauthorized');
+
+  const adm = currentUser.role === 'admin';
+
+  if (url.pathname === '/api/data' && req.method === 'GET') {
+    const people = adm
+      ? [...new Set([...data.users.filter(u => u.role === 'employee').map(u => u.name), ...data.customers.map(c => c.person)])]
+      : [currentUser.name];
+    const mo = [...new Set(data.sales.map(s => s.month))].sort();
+    const result = people.map(p => ({
+      name: p,
+      months: mo,
+      rows: data.customers.filter(c => c.person === p).map(c => {
+        const sales = data.sales.filter(s => s.customer_id === c.id);
+        const m = {};
+        sales.forEach(s => { if (s.amount) m[s.month] = s.amount; });
+        return { ...c, m, s: mo.map(k => m[k] || 0) };
+      })
+    }));
+    return json(res, { ok: true, data: result });
+  }
+
+  if (url.pathname === '/api/add' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const d = body.data || {};
+    if (!String(d.name || '').trim()) return err(res, 'Customer name is required');
+    const row = { id: data.seq++, person: adm ? (body.person || currentUser.name) : currentUser.name, m: {}, created: Date.now() };
+    KEYS.forEach(k => row[k] = String(d[k] == null ? '' : d[k]).trim());
+    data.customers.push(row);
+    saveData(data);
+    return json(res, { ok: true, id: row.id });
+  }
+
+  if (url.pathname === '/api/edit' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.customers.findIndex(c => c.id === body.id);
+    if (idx < 0) return err(res, 'Not found');
+    const customer = data.customers[idx];
+    if (!adm && customer.person !== currentUser.name) return err(res, 'Not allowed');
+    const d = body.data || {};
+    for (const [k, v] of Object.entries(d)) { if (KEYS.includes(k)) data.customers[idx][k] = String(v).trim(); }
+    if (body.person && adm) data.customers[idx].person = body.person;
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/del' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.customers.findIndex(c => c.id === body.id);
+    if (idx < 0) return err(res, 'Not found');
+    if (!adm && data.customers[idx].person !== currentUser.name) return err(res, 'Not allowed');
+    data.sales = data.sales.filter(s => s.customer_id !== body.id);
+    data.customers.splice(idx, 1);
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/sale' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.customers.findIndex(c => c.id === body.id);
+    if (idx < 0) return err(res, 'Not found');
+    if (!adm && data.customers[idx].person !== currentUser.name) return err(res, 'Not allowed');
+    const n = Number(body.amount);
+    if (String(body.month) > new Date().toISOString().slice(0, 7)) return err(res, 'Future months not allowed');
+    if (!/^\d{4}-\d\d$/.test(body.month) || isNaN(n)) return err(res, 'Invalid month or amount');
+    const product = body.product || '';
+    if (product) {
+      data.sales.push({ id: data.sales.length + 1, customer_id: body.id, customer_person: data.customers[idx].person, month: body.month, amount: n, product });
+    } else if (n) {
+      const existing = data.sales.find(s => s.customer_id === body.id && s.month === body.month && !s.product);
+      if (existing) { existing.amount = n; }
+      else { data.sales.push({ id: data.sales.length + 1, customer_id: body.id, customer_person: data.customers[idx].person, month: body.month, amount: n, product: '' }); }
+    } else {
+      data.sales = data.sales.filter(s => !(s.customer_id === body.id && s.month === body.month && s.product === (product || '')));
+    }
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/import' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    try {
+      const fd = await multipart(req);
+      const file = fd.file;
+      if (!file) return err(res, 'No file uploaded');
+      const result = await importXlsx(file.buffer || Buffer.from(file.value || '', 'binary'), file.filename || 'upload.xlsx');
+      return json(res, result);
+    } catch (e) { return err(res, e.message); }
+  }
+
+  if (url.pathname === '/api/export' && req.method === 'GET') {
+    const person = adm ? (url.searchParams.get('person') || '') : currentUser.name;
+    const customers = person ? data.customers.filter(c => c.person === person) : data.customers;
+    const mo = [...new Set(data.sales.map(s => s.month))].sort();
+    const MN = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const mName = k => MN[+k.slice(5) - 1] + " '" + k.slice(2, 4);
+    const rows = customers.map((c, i) => {
+      const sales = data.sales.filter(s => s.customer_id === c.id);
+      const m = {};
+      sales.forEach(s => { if (s.amount) m[s.month] = s.amount; });
+      return [i+1, c.segment, c.code, c.name, c.contact, c.desig, c.phone, c.status, c.email, c.area, c.city, c.person, c.address, c.pin, c.phone2, c.pmob, c.land, c.remark, c.group, c.branch, c.gaddr, ...mo.map(k => m[k] || '')];
+    });
+    const XLSX = require('xlsx');
+    const wb = XLSX.utils.book_new();
+    const header = ['Sr. No.','SEGMENT','TFAT CODE','CUSTOMER NAME','Contact person','Designation','Contact No. 1','ACTIVE/INAACTIVE','E-Mail','Area','City','TSC TEAM','Address','PINCODE','Mobile 2','Personal Mobile','Landline','Remark','Group','Branch','Google Address', ...mo.map(k => MN[+k.slice(5) - 1] + ' ' + k.slice(2, 4))];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([header, ...rows]), 'MASTER DATA');
+    const file = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
+    return json(res, { ok: true, name: (person || 'ALL_TEAM') + '.xlsx', file });
+  }
+
+  if (url.pathname === '/api/targets' && req.method === 'GET') {
+    const targets = {};
+    data.targets.forEach(t => { if (!targets[t.fy]) targets[t.fy] = {}; targets[t.fy][t.person] = { total: t.total, products: JSON.parse(t.products || '{}') }; });
+    return json(res, { ok: true, targets });
+  }
+
+  if (url.pathname === '/api/settarget' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.targets.findIndex(t => t.fy === body.fy && t.person === body.person);
+    if (idx >= 0) { data.targets[idx].total = Number(body.total) || 0; data.targets[idx].products = JSON.stringify(body.products || {}); }
+    else { data.targets.push({ fy: body.fy, person: body.person, total: Number(body.total) || 0, products: JSON.stringify(body.products || {}) }); }
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/settings' && req.method === 'GET') {
+    return json(res, { ok: true, mapsKey: (data.settings && data.settings.mapsKey) || '' });
+  }
+
+  if (url.pathname === '/api/setsettings' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    if (!data.settings) data.settings = {};
+    data.settings.mapsKey = String(body.mapsKey || '').trim();
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/projects' && req.method === 'GET') {
+    const projects = data.projects.filter(p => adm || p.person === currentUser.name);
+    return json(res, { ok: true, projects: projects.map(p => ({ ...p, items: JSON.parse(p.items || '[]'), exp: JSON.parse(p.exp || '[]'), log: JSON.parse(p.log || '[]') })) });
+  }
+
+  if (url.pathname === '/api/saveproject' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const d = body.project || {};
+    if (!String(d.title || '').trim()) return err(res, 'Project name is required');
+    if (!String(d.company || '').trim()) return err(res, 'Company is required');
+    const clean = d => ({ title: String(d.title || '').slice(0,200), company: String(d.company || '').slice(0,200), custId: d.custId ? Number(d.custId) : null, kind: String(d.kind || 'NEW').slice(0,10), stage: String(d.stage || 'Lead').slice(0,20), sector: String(d.sector || '').slice(0,60), city: String(d.city || '').slice(0,100), location: String(d.location || '').slice(0,400), glink: String(d.glink || '').slice(0,500), start: String(d.start || '').slice(0,10), end: String(d.end || '').slice(0,10), value: isFinite(+d.value) ? +d.value : 0, prob: Math.min(100, Math.max(0, isFinite(+d.prob) ? +d.prob : 0)), load: String(d.load || '').slice(0,40), voltage: String(d.voltage || '').slice(0,20), contact: String(d.contact || '').slice(0,100), mobile: String(d.mobile || '').slice(0,20), competitor: String(d.competitor || '').slice(0,200), nextAct: String(d.nextAct || '').slice(0,300), nextDate: String(d.nextDate || '').slice(0,10), notes: String(d.notes || '').slice(0,3000), items: JSON.stringify((Array.isArray(d.items) ? d.items : []).slice(0,300).map(i => ({ cat: String(i.cat || '').slice(0,40), desc: String(i.desc || '').slice(0,300), qty: isFinite(+i.qty) ? +i.qty : 0, unit: String(i.unit || '').slice(0,20), value: isFinite(+i.value) ? +i.value : 0, status: String(i.status || '').slice(0,20) }))), exp: JSON.stringify((Array.isArray(d.exp) ? d.exp : []).slice(0,100).map(i => ({ type: String(i.type || '').slice(0,40), location: String(i.location || '').slice(0,300), details: String(i.details || '').slice(0,1500), needs: String(i.needs || '').slice(0,1500), date: String(i.date || '').slice(0,10), value: isFinite(+i.value) ? +i.value : 0, status: String(i.status || '').slice(0,20) }))), log: JSON.stringify((Array.isArray(d.log) ? d.log : []).slice(0,500).map(i => ({ d: String(i.d || '').slice(0,10), text: String(i.text || '').slice(0,1500), by: String(i.by || '').slice(0,80) }))), updated: Date.now() });
+    if (d.id) {
+      const idx = data.projects.findIndex(p => p.id === d.id);
+      if (idx < 0) return err(res, 'Not found');
+      if (!adm && data.projects[idx].person !== currentUser.name) return err(res, 'Not allowed');
+      Object.assign(data.projects[idx], clean(d), { person: adm ? (d.person || data.projects[idx].person) : data.projects[idx].person });
+    } else {
+      data.projects.push({ id: data.seq++, ...clean(d), person: adm ? (d.person || currentUser.name) : currentUser.name, created: Date.now() });
+    }
+    saveData(data);
+    return json(res, { ok: true, id: d.id });
+  }
+
+  if (url.pathname === '/api/delproject' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.projects.findIndex(p => p.id === body.id);
+    if (idx < 0) return err(res, 'Not found');
+    if (!adm && data.projects[idx].person !== currentUser.name) return err(res, 'Not allowed');
+    data.projects.splice(idx, 1);
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/backup' && req.method === 'GET') {
+    if (!adm) return err(res, 'Admin only');
+    return json(res, { ok: true, json: JSON.stringify({ users: data.users, rows: data.customers, sales: data.sales, projects: data.projects, targets: data.targets, settings: data.settings }) });
+  }
+
+  if (url.pathname === '/api/restore' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const backup = JSON.parse(body.json);
+    if (!backup.users || !backup.rows) return err(res, 'Invalid backup file');
+    data.users = backup.users;
+    data.customers = backup.rows;
+    data.sales = backup.sales || [];
+    data.projects = backup.projects || [];
+    data.targets = backup.targets || [];
+    data.settings = backup.settings || data.settings;
+    const maxId = data.customers.reduce((m, c) => Math.max(m, c.id || 0), 0);
+    data.seq = maxId + 1;
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/users' && req.method === 'GET') {
+    if (!adm) return err(res, 'Admin only');
+    return json(res, { ok: true, users: data.users.map(({ id, name, role, off, created }) => ({ id, name, role, off: !!off, created })) });
+  }
+
+  if (url.pathname === '/api/adduser' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const id = String(body.id || '').trim().toLowerCase();
+    const role = body.role === 'admin' ? 'admin' : 'employee';
+    let name = String(body.name || '').trim();
+    if (!id || !body.pw || !name) return err(res, 'Name, login ID and password are all required');
+    if (!/^[a-z0-9._-]{3,30}$/.test(id)) return err(res, 'Login ID must be 3 to 30 characters');
+    if (String(body.pw).length < 6) return err(res, 'Password must be at least 6 characters');
+    if (data.users.some(u => u.id === id)) return err(res, 'This login ID already exists');
+    if (role === 'employee') { name = name.toUpperCase(); if (data.users.some(u => u.role === 'employee' && u.name === name)) return err(res, 'A marketing person with this name already has a login'); }
+    const salt = crypto.randomBytes(8).toString('hex');
+    const hash = hashPassword(body.pw, salt);
+    data.users.push({ id, name, role, salt, hash, off: 0, created: Date.now() });
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/edituser' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.users.findIndex(u => u.id === body.id);
+    if (idx < 0) return err(res, 'User not found');
+    const nrole = body.role === undefined ? data.users[idx].role : (body.role === 'admin' ? 'admin' : 'employee');
+    const noff = body.off === undefined ? !!data.users[idx].off : !!body.off;
+    if (data.users[idx].id === currentUser.id && (nrole !== 'admin' || noff)) return err(res, 'You cannot change your own role or disable your own login');
+    if (data.users[idx].role === 'admin' && (nrole !== 'admin' || noff) && data.users.filter(u => u.role === 'admin' && !u.off).length <= 1) return err(res, 'At least one active administrator is required');
+    let nname = body.name === undefined ? data.users[idx].name : String(body.name).trim();
+    if (!nname) return err(res, 'Name is required');
+    if (nrole === 'employee') nname = nname.toUpperCase();
+    if (nrole === 'employee' && data.users.some(u => u.id !== body.id && u.role === 'employee' && u.name === nname)) return err(res, 'A marketing person with this name already exists');
+    if (nname !== data.users[idx].name && data.users[idx].role === 'employee') {
+      const oldName = data.users[idx].name;
+      data.customers.forEach(c => { if (c.person === oldName) c.person = nname; });
+      data.projects.forEach(p => { if (p.person === oldName) p.person = nname; });
+    }
+    data.users[idx].name = nname;
+    data.users[idx].role = nrole;
+    data.users[idx].off = noff ? 1 : 0;
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/setpw' && req.method === 'POST') {
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.users.findIndex(u => u.id === body.id);
+    if (idx < 0) return err(res, 'User not found');
+    if (!adm && data.users[idx].id !== currentUser.id) return err(res, 'Not allowed');
+    if (String(body.pw || '').length < 6) return err(res, 'Password must be at least 6 characters');
+    const salt = crypto.randomBytes(8).toString('hex');
+    data.users[idx].salt = salt;
+    data.users[idx].hash = hashPassword(body.pw, salt);
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/deluser' && req.method === 'POST') {
+    if (!adm) return err(res, 'Admin only');
+    let body;
+    try { body = await body(req); } catch (e) { return err(res, 'Invalid JSON'); }
+    const idx = data.users.findIndex(u => u.id === body.id);
+    if (idx < 0) return err(res, 'User not found');
+    if (data.users[idx].id === currentUser.id) return err(res, 'You cannot remove your own login');
+    if (data.users[idx].role === 'admin' && data.users.filter(u => u.role === 'admin' && !u.off).length <= 1) return err(res, 'At least one active administrator is required');
+    data.users.splice(idx, 1);
+    saveData(data);
+    return json(res, { ok: true });
+  }
+
+  if (url.pathname === '/api/health' && req.method === 'GET') {
+    return json(res, { ok: true, status: 'healthy', customers: data.customers.length, users: data.users.length });
+  }
+
+  err(res, 'Not found');
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('CRM Server running on port ' + PORT);
+  console.log('Admin login: admin / admin123');
+  console.log('Data file: ' + DATA_FILE);
+});
